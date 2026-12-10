@@ -7,6 +7,7 @@ there, every entry points at a directory that exists, and every skill has usable
 
 import json
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -25,22 +26,69 @@ def load(path):
         return json.load(handle)
 
 
+def _parse_block_scalar(lines, start_idx, indicator):
+    """Parse a YAML block scalar (>, >-, |, |-) starting after the key line."""
+    collected = []
+    idx = start_idx
+    while idx < len(lines):
+        raw = lines[idx]
+        if raw.strip() and not raw[0].isspace():
+            break
+        collected.append(raw)
+        idx += 1
+
+    while collected and not collected[-1].strip():
+        collected.pop()
+
+    dedented = textwrap.dedent("\n".join(collected)).splitlines()
+    if indicator.startswith(">"):
+        paragraphs = []
+        current = []
+        for line in dedented:
+            if line.strip():
+                current.append(line.strip())
+            else:
+                if current:
+                    paragraphs.append(" ".join(current))
+                    current = []
+                paragraphs.append("")
+        if current:
+            paragraphs.append(" ".join(current))
+        result = "\n".join(paragraphs)
+    else:
+        result = "\n".join(dedented)
+
+    if result and not indicator.endswith("-"):
+        result += "\n"
+    return result, idx
+
+
 def frontmatter(path):
     """Read the YAML frontmatter of a SKILL.md as a flat dict of strings.
 
-    Only the subset this repository uses is supported: one ``key: value`` per line. A skill
-    that needs more than that should say so, and this parser should grow with it.
+    Supports single-line ``key: value`` entries as well as YAML block scalars
+    (``>``, ``>-``, ``|``, ``|-``).
     """
     text = path.read_text(encoding="utf-8")
     assert text.startswith("---\n"), "%s must start with frontmatter" % path
     end = text.index("\n---\n", 3)
     block = text[4:end]
+    lines = block.splitlines()
     data = {}
-    for line in block.splitlines():
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         if not line.strip():
+            idx += 1
             continue
         key, _, value = line.partition(":")
-        data[key.strip()] = value.strip()
+        key = key.strip()
+        value = value.strip()
+        if value in (">", ">-", "|", "|-"):
+            data[key], idx = _parse_block_scalar(lines, idx + 1, value)
+        else:
+            data[key] = value
+            idx += 1
     body = text[end + 5 :]
     return data, body
 
@@ -119,6 +167,24 @@ def test_every_skill_has_usable_frontmatter(path):
     if "name" in data:
         assert data["name"] == path.parent.name, "the frontmatter name must match the folder"
     assert len(body.strip()) > 200, "the instructions are too thin to be useful"
+
+
+def test_frontmatter_supports_folded_and_literal_block_scalars(tmp_path):
+    fixture = ROOT / "tests" / "fixtures" / "folded-description.md"
+    data, _ = frontmatter(fixture)
+    assert data["name"] == "folded"
+    assert (
+        data["description"]
+        == "Reviews Arabic text and reports the mechanical defects. Use when the user asks for a review."
+    )
+
+    literal = tmp_path / "literal.md"
+    literal.write_text(
+        "---\nname: literal\ndescription: |\n  First line.\n  Second line.\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    literal_data, _ = frontmatter(literal)
+    assert literal_data["description"] == "First line.\nSecond line.\n"
 
 
 @pytest.mark.parametrize("path", skill_files(), ids=lambda path: path.parent.name)
